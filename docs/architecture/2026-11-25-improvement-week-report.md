@@ -18,8 +18,9 @@ change has been merged to `main` as of this report.
 
 ## Combined verification
 
-All eight branches were merged in an isolated temporary worktree. The combined tree passed **373
-Python tests**, `uv run ruff check .`, `uv lock --check`, `uv build`, and `git diff --check`.
+All eight branches were merged in an isolated temporary worktree. The combined tree initially
+passed 373 Python tests. After the December 4 Opus review fixes, the rollup passed **376 Python
+tests**, `uv run ruff check .`, `uv lock --check`, `uv build`, and `git diff --check`.
 Fresh Python 3.14.5 environments installed the wheel and source archive with dependencies. The
 installed wheel completed CLI remember → MCP get/correct → CLI inspect/preview → MCP digest-bound
 delete → CLI integrity status. Direct Python and MCP real-application demos both completed offline.
@@ -38,9 +39,13 @@ memory use or multi-user workloads.
   reviewing the focused PRs.
 - GitHub reports no automated checks or reviews on these PRs. Local tests and package smoke provide
   the evidence above; a repository CI gate remains future work.
-- An uncertain paid Kimi call stops automatic resume. Manual billing reconciliation or a durable
-  per-call ledger is still needed to continue that particular report safely.
-- The Mem0 watchdog uses `SIGALRM` and therefore runs only where that signal is available.
+- An uncertain paid Kimi call stops automatic resume. Successful returned calls now have a
+  per-call checkpoint, but a provider response that fails validation can still have an unrecorded
+  charge. A later judge preflight can also stop a partially paid question. Manual billing
+  reconciliation and a validated partial-question resume path are still needed to continue those
+  reports safely. See the [December 4 Opus review](claude-reviews/2026-12-04-opus-pr9-review.md).
+- The Mem0 watchdog uses `SIGALRM` and therefore runs only where that signal is available. Its
+  wall-clock limit is best effort if Mem0 search waits inside an entity-boost thread pool.
 - Backup and export no-clobber publication relies on same-directory hard links. The temporary file
   is created in the destination directory; overwrite still requires an explicit request.
 
