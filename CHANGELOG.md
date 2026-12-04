@@ -8,7 +8,8 @@ All notable changes to this project are documented here.
 
 - The local Mem0 comparator now sets a configurable per-question `SIGALRM` deadline, records timed
   out questions in its checkpoint, and restores the signal handler after each question. Paid Kimi
-  runner resume safety is addressed separately.
+  runner resume safety is addressed separately. Its deadline escapes broad third-party
+  `except Exception` handlers during ingestion.
 
 ### Fixed
 
