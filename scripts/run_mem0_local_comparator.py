@@ -38,8 +38,8 @@ EMBED_DIMS = 384
 QUESTION_DEADLINE_S = 3600
 
 
-class QuestionDeadlineExceeded(TimeoutError):
-    """Raised when local ingestion or search exceeds one question's wall-clock limit."""
+class QuestionDeadlineExceeded(BaseException):
+    """Escape broad third-party ``except Exception`` handlers when a question times out."""
 
 
 def _on_alarm(signum: int, frame: object) -> None:  # noqa: ARG001

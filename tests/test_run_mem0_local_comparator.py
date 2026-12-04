@@ -71,3 +71,12 @@ def test_session_failure_handler_does_not_swallow_deadline(tmp_path, monkeypatch
             ollama_url="http://127.0.0.1:11434",
             model="test",
         )
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="SIGALRM is Unix-only")
+def test_deadline_escapes_third_party_exception_handler() -> None:
+    with pytest.raises(runner.QuestionDeadlineExceeded), runner.question_deadline(5):
+        try:
+            signal.raise_signal(signal.SIGALRM)
+        except Exception:
+            pytest.fail("a third-party Exception handler swallowed the deadline")
