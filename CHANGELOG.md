@@ -13,6 +13,14 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Restore recognizes literal filenames containing SQLite URI characters and validates the store
+  manifest before publishing the verified copy.
+- Vector and keyword recall apply eligibility before limiting candidates, so expired memories
+  cannot crowd live matches out of the results.
+- JSON export uses one read snapshot across records and provenance during concurrent writes.
+- Store and artifact creation preserve existing directory permissions and create missing parent
+  directories with owner-only access.
+
 - Hard deletion now computes the lineage and descendant set, deletes it, and verifies absence under
   one SQLite write transaction. A concurrent derived memory cannot survive with its source link
   removed. CLI and MCP hard deletion require the preview digest or an explicit force-current choice;

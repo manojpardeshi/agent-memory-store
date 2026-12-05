@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 
@@ -41,16 +42,18 @@ def test_subject_export_spans_private_and_shared_scopes(store: MemoryStore) -> N
     assert {item["content"] for item in exported["memories"]} == {"Private", "Shared"}
 
 
-def test_backup_restore_round_trip(store: MemoryStore, tmp_path) -> None:
+@pytest.mark.parametrize("filename", ["backup.sqlite3", "archive ?#%20.sqlite3"])
+def test_backup_restore_round_trip(store: MemoryStore, tmp_path, filename) -> None:
     scope = Scope.private("me", "personal", "codex")
     first = store.remember("fact", "Included in backup", scope)
-    backup = tmp_path / "backup.sqlite3"
+    backup = tmp_path / filename
     store.backup(backup)
     assert backup.stat().st_mode & 0o777 == 0o600
     store.remember("fact", "Not included in backup", scope)
 
     restored = tmp_path / "restored.sqlite3"
     restore_database(backup, restored)
+    assert not (tmp_path / "archive ").exists()
     assert restored.stat().st_mode & 0o777 == 0o600
     with MemoryStore(restored, DeterministicEmbedder(64)) as restored_store:
         exported = restored_store.export_data(all_scopes=True)
@@ -112,3 +115,50 @@ def test_whole_store_export_requires_explicit_selector(store: MemoryStore) -> No
     with pytest.raises(ValueError, match="select exactly one"):
         store.export_data()
     assert store.export_data(all_scopes=True)["all_scopes"] is True
+
+
+def test_restore_rejects_unrelated_sqlite_file(tmp_path) -> None:
+    source = tmp_path / "notes.db"
+    connection = sqlite3.connect(source)
+    connection.execute("CREATE TABLE notes(title TEXT)")
+    connection.close()
+    destination = tmp_path / "restored.db"
+    with pytest.raises(database.StoreCompatibilityError, match="manifest"):
+        restore_database(source, destination)
+    assert not destination.exists()
+
+
+def test_store_preserves_existing_parent_permissions(tmp_path, embedder) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o750)
+    with MemoryStore(shared / "memory.db", embedder) as store:
+        destination = shared / "new" / "nested" / "backup.db"
+        store.backup(destination)
+    assert shared.stat().st_mode & 0o777 == 0o750
+    for directory in (destination.parent, destination.parent.parent):
+        assert directory.stat().st_mode & 0o777 == 0o700
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_export_keeps_snapshot_across_concurrent_delete(store, embedder, monkeypatch) -> None:
+    scope = Scope.private("me", "personal", "codex")
+    source = store.remember("fact", "source", scope)
+    child = store.remember("summary", "derived", scope, source_memory_ids=[source.memory_id])
+    load = store._records_by_internal_ids
+    with MemoryStore(store.path, embedder) as writer:
+        writer.connection.execute("PRAGMA busy_timeout=0")
+
+        def load_then_delete(ids):
+            records = load(ids)
+            writer.forget(source.memory_id)
+            return records
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_records_by_internal_ids", load_then_delete)
+            data = store.export_data(scope)
+    assert [item["memory_id"] for item in data["memories"]] == [source.memory_id, child.memory_id]
+    assert [(e["source_memory_id"], e["child_memory_id"]) for e in data["provenance"]] == [
+        (source.memory_id, child.memory_id)
+    ]
+    assert store.export_data(scope)["memories"] == []

@@ -272,3 +272,13 @@ def test_fusion_scores_are_exact_so_equal_scores_tie() -> None:
     assert scores[1] == Fraction(1, 65)
     assert scores[2] == Fraction(1, 78) + Fraction(1, 390) == Fraction(1, 65)
     assert 1.0 / 78 + 1.0 / 390 != 1.0 / 65  # the float artifact the exact scores remove
+
+
+def test_expired_keyword_matches_do_not_hide_live_match(hashed_store) -> None:
+    needle = hashed_store.remember("fact", NEEDLE, SCOPE)
+    _fill(hashed_store, count=65)
+    for _ in range(55):
+        hashed_store.remember("fact", "quibblefrost", SCOPE, expires_at="2001-01-01T00:00:00Z")
+    hits = hashed_store.recall("quibblefrost", SCOPE, retrieval="hybrid",
+                               limit=3, relevance_filter=None)
+    assert needle.memory_id in [hit.memory.memory_id for hit in hits]

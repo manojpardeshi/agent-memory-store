@@ -58,10 +58,12 @@ def test_v2_json_import_round_trip_preserves_logical_graph_and_operation_ids(tmp
     assert preview.source_format_version == 2
     assert preview.self_contained is True
     assert preview.memory_count == 3
+    destination.parent.chmod(0o750)
     receipt = import_json_store(
         export, destination, embedder, expected_digest=preview.digest, batch_size=1
     )
 
+    assert destination.parent.stat().st_mode & 0o777 == 0o750
     assert receipt["published"] is True
     assert receipt["verified"] is True
     assert receipt["provenance_loss_accepted"] is False

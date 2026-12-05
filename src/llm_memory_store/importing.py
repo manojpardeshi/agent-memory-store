@@ -10,13 +10,12 @@ import tempfile
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .database import immediate_transaction, utc_now
+from .database import ensure_private_parent, immediate_transaction, utc_now
 from .embeddings import Embedder, embedding_identity
 from .migration import _embed_active_rows
 from .models import Scope
@@ -529,9 +528,7 @@ def import_json_store(
         )
 
     destination_path = Path(preview.destination)
-    destination_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with suppress(OSError):
-        destination_path.parent.chmod(0o700)
+    ensure_private_parent(destination_path)
     with tempfile.TemporaryDirectory(
         prefix=f".{destination_path.name}.import-", dir=destination_path.parent
     ) as directory:

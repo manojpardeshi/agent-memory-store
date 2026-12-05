@@ -918,15 +918,21 @@ class MemoryStore:
         # draws its candidates from what recall would return at limit=RERANK_POOL.
         pool_limit = depth if hybrid else max(RERANK_POOL, limit) if rerank else limit
         candidate_limit = max(pool_limit * 4, 20)
+        now = datetime.now(UTC)
+        cutoff = now.isoformat(timespec="microseconds")
         candidates: dict[int, float] = {}
         for scope_id in scope_ids:
             rows = self.connection.execute(
                 """
                 SELECT rowid, distance FROM memory_vectors
                 WHERE embedding MATCH ? AND k = ? AND scope_id = ?
+                  AND rowid IN (
+                      SELECT id FROM memories WHERE scope_id = ? AND status = 'active'
+                        AND embedding_status = 'ready' AND (expires_at IS NULL OR expires_at > ?)
+                  )
                 ORDER BY distance
                 """,
-                (query_vector, candidate_limit, scope_id),
+                (query_vector, candidate_limit, scope_id, scope_id, cutoff),
             ).fetchall()
             for row in rows:
                 internal_id = int(row["rowid"])
@@ -935,14 +941,13 @@ class MemoryStore:
         vector_candidate_ids = set(candidates)
         keyword_ranked: list[int] = []
         if hybrid:
-            keyword_ranked = self._keyword_ranking(query, scope_ids, depth)
+            keyword_ranked = self._keyword_ranking(query, scope_ids, depth, cutoff=cutoff)
             candidates.update(
                 self._vector_distances(
                     query_vector, [i for i in keyword_ranked if i not in candidates]
                 )
             )
 
-        now = datetime.now(UTC)
         # Score every candidate from one batched status query, then load full records only
         # for the results actually returned. Previously each candidate cost a status query
         # plus a full two-query record load, even candidates cut by the limit.
@@ -1041,7 +1046,9 @@ class MemoryStore:
             self.reranker = FastEmbedReranker()
         return self.reranker
 
-    def _keyword_ranking(self, query: str, scope_ids: Sequence[int], depth: int) -> list[int]:
+    def _keyword_ranking(
+        self, query: str, scope_ids: Sequence[int], depth: int, *, cutoff: str | None = None
+    ) -> list[int]:
         """Return active, embedded memory ids in the given scopes by BM25 rank."""
 
         match = keyword_query(query)
@@ -1053,10 +1060,11 @@ class MemoryStore:
             SELECT m.id FROM {KEYWORD_INDEX_TABLE} k JOIN memories m ON m.id = k.rowid
             WHERE {KEYWORD_INDEX_TABLE} MATCH ? AND m.scope_id IN ({marks})
               AND m.status = 'active' AND m.embedding_status = 'ready'
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
             ORDER BY bm25({KEYWORD_INDEX_TABLE}), m.id
             LIMIT ?
             """,
-            (match, *scope_ids, depth),
+            (match, *scope_ids, cutoff or utc_now(), depth),
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
@@ -1495,6 +1503,15 @@ class MemoryStore:
         selector_count = int(scope is not None) + int(subject is not None) + int(all_scopes)
         if selector_count != 1:
             raise ValueError("select exactly one of scope, subject, or all_scopes=True")
+        if self.connection.in_transaction:
+            return self._export_snapshot(scope, subject, all_scopes)
+        with self.connection:
+            self.connection.execute("BEGIN")
+            return self._export_snapshot(scope, subject, all_scopes)
+
+    def _export_snapshot(
+        self, scope: Scope | None, subject: str | None, all_scopes: bool
+    ) -> dict[str, Any]:
         if scope is not None:
             scope_id = self._find_scope_id(scope)
             if scope_id is None:

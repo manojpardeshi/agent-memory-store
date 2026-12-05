@@ -65,6 +65,7 @@ def test_embedding_migration_preserves_logical_graph_and_rebuilds_vectors(tmp_pa
     assert preview.source_embedding["dimension"] == 64
     assert preview.target_embedding["dimension"] == 96
 
+    destination.parent.chmod(0o750)
     receipt = migrate_embeddings(
         source_path,
         destination,
@@ -77,6 +78,7 @@ def test_embedding_migration_preserves_logical_graph_and_rebuilds_vectors(tmp_pa
         batch_size=1,
     )
 
+    assert destination.parent.stat().st_mode & 0o777 == 0o750
     assert receipt["published"] is True
     assert receipt["verified"] is True
     assert receipt["embedded_active_memories"] == 2
