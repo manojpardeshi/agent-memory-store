@@ -456,3 +456,12 @@ def test_typed_memory_requires_valid_role(store: MemoryStore) -> None:
         store.remember("turn", "Missing role", scope)
     with pytest.raises(ValueError, match="only valid for turn"):
         store.remember("fact", "No speaker role", scope, role="user")
+
+
+def test_expired_neighbors_do_not_hide_live_recall_result(store) -> None:
+    scope = Scope.private("me", "personal", "codex")
+    live = store.remember("fact", "The garden gate is green", scope)
+    for _ in range(25):
+        store.remember("fact", "garden gate", scope, expires_at="2001-01-01T00:00:00Z")
+    result = store.recall("garden gate", scope, limit=1, relevance_filter=None)
+    assert [hit.memory.memory_id for hit in result] == [live.memory_id]

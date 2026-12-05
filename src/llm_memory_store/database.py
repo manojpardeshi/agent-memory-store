@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import sqlite_vec
@@ -27,10 +27,13 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
-def _secure_parent(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with suppress(OSError):
-        path.parent.chmod(0o700)
+def ensure_private_parent(path: Path) -> None:
+    """Create missing directories owner-only, preserving existing directory permissions."""
+    parent = path.parent
+    if not parent.is_dir():
+        if parent != parent.parent:
+            ensure_private_parent(parent)
+        parent.mkdir(mode=0o700, exist_ok=True)
 
 
 def _secure_create(path: Path) -> None:
@@ -63,7 +66,7 @@ def connect_database(path: Path, *, read_only: bool = False) -> sqlite3.Connecti
             f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0, isolation_level=None
         )
     else:
-        _secure_parent(path)
+        ensure_private_parent(path)
         _secure_create_if_missing(path)
         connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
     connection.row_factory = sqlite3.Row
@@ -365,7 +368,7 @@ def immediate_transaction(connection: sqlite3.Connection) -> Iterator[None]:
 def consistent_backup(
     source: sqlite3.Connection, destination: Path, *, overwrite: bool = False
 ) -> None:
-    _secure_parent(destination)
+    ensure_private_parent(destination)
     if destination.exists() and not overwrite:
         raise FileExistsError(f"backup destination already exists: {destination}")
     descriptor, temporary_name = tempfile.mkstemp(
@@ -397,7 +400,7 @@ def consistent_backup(
 def secure_write_text(destination: Path, content: str, *, overwrite: bool = False) -> None:
     """Atomically write a sensitive text artifact without a permissive creation window."""
 
-    _secure_parent(destination)
+    ensure_private_parent(destination)
     if destination.exists() and not overwrite:
         raise FileExistsError(f"destination already exists: {destination}")
     descriptor, temporary_name = tempfile.mkstemp(
@@ -432,27 +435,19 @@ def restore_database(source: Path, destination: Path) -> None:
         raise FileNotFoundError(source)
     if source.resolve() == destination.resolve():
         raise ValueError("source and destination must differ")
-    _secure_parent(destination)
+    ensure_private_parent(destination)
     if destination.exists():
         raise FileExistsError(
             f"restore destination already exists: {destination}; restore into a new path"
         )
-    _secure_create(destination)
-    source_connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
-    target_connection = sqlite3.connect(destination)
-    try:
-        load_vector_extension(source_connection)
-        result = source_connection.execute("PRAGMA integrity_check").fetchone()[0]
-        if result != "ok":
-            raise RuntimeError(f"source integrity check failed: {result}")
-        source_connection.backup(target_connection)
-    except BaseException:
-        target_connection.close()
-        source_connection.close()
-        with suppress(FileNotFoundError):
-            destination.unlink()
-        raise
-    else:
-        target_connection.close()
-        source_connection.close()
-        destination.chmod(0o600)
+    with closing(connect_database(source, read_only=True)) as connection:
+        # Validate and copy the same snapshot even if the source is a live store.
+        connection.execute("BEGIN")
+        if not _manifest_exists(connection):
+            raise StoreCompatibilityError("restore source has no store manifest")
+        manifest = connection.execute(
+            "SELECT schema_version FROM store_manifest WHERE id=1"
+        ).fetchone()
+        if manifest is None or manifest["schema_version"] != SCHEMA_VERSION:
+            raise StoreCompatibilityError("restore source has a missing or unsupported manifest")
+        consistent_backup(connection, destination)
