@@ -6,8 +6,8 @@ defect was fixed (`docs/architecture/benchmarks/2026-08-03-question-date-harness
 Every paid answer run so far rendered "Question Date: Not specified", so temporal questions
 of the form "how many days ago ..." were unanswerable and the answerer correctly declined.
 
-The paired development runner is a two-arm instrument that requires a candidate replay and
-is left untouched: it produced recorded evidence and must stay reproducible. This runner
+The paired development runner is a two-arm instrument that requires a candidate replay.
+Its recorded evaluation protocol remains frozen. This runner
 reuses its exact frozen answerer and judge protocol by importing the same prompts, model,
 system prompts, reasoning efforts, token limits, and three-vote majority rule, and changes
 only two things: one arm instead of two, and a resolved question date.
@@ -155,6 +155,35 @@ def _record_cost(report: dict[str, Any], call: dict[str, Any]) -> None:
     )
 
 
+def _ensure_call_budget(
+    report: dict[str, Any], body: bytes, max_completion_tokens: int, max_call_usd: float
+) -> None:
+    worst = worst_case_cost_usd(body, max_completion_tokens)
+    if worst > max_call_usd:
+        raise BaselineRunError(
+            f"request worst-case ${worst:.6f} exceeds per-call ceiling ${max_call_usd:.6f}"
+        )
+    if worst > _remaining(report):
+        raise BaselineRunError(
+            f"worst-case ${worst:.6f} exceeds remaining ${_remaining(report):.6f}; stopping"
+        )
+
+
+def _checkpoint_paid_call(
+    report: dict[str, Any], output: Path, *, slot: str, body: bytes, call: dict[str, Any]
+) -> None:
+    """Keep completed-call cost and response available if the question later stops."""
+    report["in_flight_calls"].append(
+        {
+            "slot": slot,
+            "request_sha256": hashlib.sha256(body).hexdigest(),
+            "result": call["result"],
+            "usage": call["usage"],
+        }
+    )
+    _atomic_write_json(output, report)
+
+
 def _guarded_call(
     report: dict[str, Any],
     api_key: str,
@@ -165,11 +194,7 @@ def _guarded_call(
     timeout_seconds: int,
 ) -> dict[str, Any]:
     """Refuse a call whose worst case could exceed the remaining ledger."""
-    worst = worst_case_cost_usd(body, max_completion_tokens)
-    if worst > _remaining(report):
-        raise BaselineRunError(
-            f"worst-case ${worst:.6f} exceeds remaining ${_remaining(report):.6f}; stopping"
-        )
+    _ensure_call_budget(report, body, max_completion_tokens, max_call_usd)
     for attempt in range(len(RATE_LIMIT_BACKOFF_S) + 1):
         try:
             call = run_kimi_call(
@@ -219,6 +244,32 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _validate_resume_report(
+    report: dict[str, Any],
+    *,
+    experiment_id: str,
+    question_ids: list[str],
+    input_identity: dict[str, Any],
+    max_total_usd: float,
+) -> None:
+    if report.get("model") != MODEL or report.get("experiment_id") != experiment_id:
+        raise BaselineRunError("existing report belongs to a different experiment or model")
+    if report.get("question_ids") != question_ids or report.get("input_identity") != input_identity:
+        raise BaselineRunError("existing report has different frozen inputs")
+    if report.get("budget", {}).get("max_total_usd") != max_total_usd:
+        raise BaselineRunError("existing report has a different budget")
+    if not isinstance(report.get("questions"), dict):
+        raise BaselineRunError("existing report has invalid questions")
+    if report.get("in_flight_question") is not None:
+        raise BaselineRunError(
+            "uncertain in-flight Kimi question; automatic resume could repeat a billed call"
+        )
+    if "in_flight_question" not in report and any(
+        question_id not in report["questions"] for question_id in question_ids
+    ):
+        raise BaselineRunError("legacy incomplete report has no in-flight call marker")
+
+
 def run_baseline(
     *,
     dataset: Path,
@@ -242,11 +293,21 @@ def run_baseline(
     if missing:
         raise BaselineRunError(f"checkpoints are missing questions: {missing[:5]}")
     question_dates = load_question_dates(dataset)
+    input_identity = {
+        "dataset_sha256": dataset_sha,
+        "selection_sha256": _sha256(selection),
+        "checkpoint_sha256": [_sha256(p) for p in checkpoints],
+    }
 
     if output.exists():
         report = json.loads(output.read_text(encoding="utf-8"))
-        if report.get("model") != MODEL or report.get("experiment_id") != experiment_id:
-            raise BaselineRunError("existing report belongs to a different experiment or model")
+        _validate_resume_report(
+            report,
+            experiment_id=experiment_id,
+            question_ids=question_ids,
+            input_identity=input_identity,
+            max_total_usd=max_total_usd,
+        )
     else:
         report = {
             "schema_version": 1,
@@ -257,6 +318,8 @@ def run_baseline(
             "judge_repeats": JUDGE_REPEATS,
             "question_ids": question_ids,
             "questions": {},
+            "in_flight_question": None,
+            "in_flight_calls": [],
             "budget": {"max_total_usd": max_total_usd, "spent_usd": 0.0},
             "protocol": {
                 "answer_system_prompt_sha256": _sha256_text(ANSWER_SYSTEM_PROMPT),
@@ -272,11 +335,7 @@ def run_baseline(
                 "per-question answers and labels for these ids may be aggregated but must "
                 "not be read to design or tune a candidate; they are held for validation"
             ),
-            "input_identity": {
-                "dataset_sha256": dataset_sha,
-                "selection_sha256": _sha256(selection),
-                "checkpoint_sha256": [_sha256(p) for p in checkpoints],
-            },
+            "input_identity": input_identity,
             "started_at": datetime.now(UTC).isoformat(),
         }
         _atomic_write_json(output, report)
@@ -290,19 +349,27 @@ def run_baseline(
 
         resolved_date = question_dates.get(question_id) or entry.get("questionDate")
         prompt = build_answer_prompt(entry["question"], results, resolved_date)
+        answer_body = build_kimi_request(
+            prompt,
+            system_prompt=ANSWER_SYSTEM_PROMPT,
+            reasoning_effort=ANSWER_EFFORT,
+            max_completion_tokens=ANSWER_MAX_COMPLETION_TOKENS,
+            judge=False,
+        )
+        _ensure_call_budget(report, answer_body, ANSWER_MAX_COMPLETION_TOKENS, ANSWER_MAX_CALL_USD)
+        report["in_flight_question"] = question_id
+        report["in_flight_calls"] = []
+        _atomic_write_json(output, report)
         answer_call = _guarded_call(
             report,
             api_key,
-            build_kimi_request(
-                prompt,
-                system_prompt=ANSWER_SYSTEM_PROMPT,
-                reasoning_effort=ANSWER_EFFORT,
-                max_completion_tokens=ANSWER_MAX_COMPLETION_TOKENS,
-                judge=False,
-            ),
+            answer_body,
             max_completion_tokens=ANSWER_MAX_COMPLETION_TOKENS,
             max_call_usd=ANSWER_MAX_CALL_USD,
             timeout_seconds=timeout_seconds,
+        )
+        _checkpoint_paid_call(
+            report, output, slot=f"answer:{question_id}", body=answer_body, call=answer_call
         )
         answer_text = answer_call["result"]
 
@@ -310,20 +377,28 @@ def run_baseline(
             entry["question"], entry["groundTruth"], answer_text, entry["questionType"]
         )
         votes: list[str] = []
-        for _ in range(JUDGE_REPEATS):
+        for repeat in range(JUDGE_REPEATS):
+            judge_body = build_kimi_request(
+                judge_prompt,
+                system_prompt=JUDGE_SYSTEM_PROMPT,
+                reasoning_effort=JUDGE_EFFORT,
+                max_completion_tokens=JUDGE_MAX_COMPLETION_TOKENS,
+                judge=True,
+            )
             judge_call = _guarded_call(
                 report,
                 api_key,
-                build_kimi_request(
-                    judge_prompt,
-                    system_prompt=JUDGE_SYSTEM_PROMPT,
-                    reasoning_effort=JUDGE_EFFORT,
-                    max_completion_tokens=JUDGE_MAX_COMPLETION_TOKENS,
-                    judge=True,
-                ),
+                judge_body,
                 max_completion_tokens=JUDGE_MAX_COMPLETION_TOKENS,
                 max_call_usd=JUDGE_MAX_CALL_USD,
                 timeout_seconds=timeout_seconds,
+            )
+            _checkpoint_paid_call(
+                report,
+                output,
+                slot=f"judge:{question_id}:{repeat}",
+                body=judge_body,
+                call=judge_call,
             )
             votes.append(str(parse_judge_response(judge_call["result"])["label"]))
         label = collections.Counter(votes).most_common(1)[0][0]
@@ -342,6 +417,8 @@ def run_baseline(
             "judge_unanimous": len(set(votes)) == 1,
             "label": label,
         }
+        report["in_flight_question"] = None
+        report["in_flight_calls"] = []
         _atomic_write_json(output, report)
         print(
             f"[{position}/{len(pending)}] {question_id} {label} "
